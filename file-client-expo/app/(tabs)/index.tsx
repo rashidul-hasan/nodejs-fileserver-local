@@ -13,11 +13,12 @@ import {
   Platform,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-// import { downloadAsync, documentDirectory, getInfoAsync } from 'expo-file-system/legacy';
-import * as FileSystem from 'expo-file-system';
+import { downloadAsync, documentDirectory, getInfoAsync } from 'expo-file-system/legacy';
+// import * as FileSystem from 'expo-file-system';
 import * as Network from 'expo-network';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { router } from 'expo-router';
+import * as Sharing from 'expo-sharing';
 
 const DISCOVERY_PORT = 3001;
 const DISCOVERY_TIMEOUT = 5000;
@@ -176,8 +177,6 @@ export default function FileClient() {
     }
   };
 
-  // Download file
-
 
 const downloadFile = async (fileName) => {
   try {
@@ -199,51 +198,18 @@ const downloadFile = async (fileName) => {
               }));
 
               if (Platform.OS === 'android') {
-                // Android: Use Storage Access Framework to save to Downloads
-                const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
-                
-                if (!permissions.granted) {
-                  Alert.alert('Permission Denied', 'Cannot save file without storage permission');
-                  setDownloadingFiles(prev => ({
-                    ...prev,
-                    [fileName]: { progress: 0, status: 'error' }
-                  }));
-                  return;
-                }
-
-                // Download to cache first
-                const tempUri = FileSystem.cacheDirectory + fileName;
-                const downloadResult = await FileSystem.downloadAsync(url, tempUri);
+                // Android: Download to app's directory first, then use sharing
+                const fileUri = documentDirectory + fileName;
+                const downloadResult = await downloadAsync(url, fileUri);
 
                 if (downloadResult.status === 200) {
-                  // Create file in user-selected directory (typically Downloads)
-                  const fileUri = await FileSystem.StorageAccessFramework.createFileAsync(
-                    permissions.directoryUri,
-                    fileName,
-                    'application/octet-stream' // Adjust mime type as needed
-                  );
-
-                  // Read the downloaded file and write to new location
-                  const fileContent = await FileSystem.readAsStringAsync(tempUri, {
-                    encoding: FileSystem.EncodingType.Base64,
-                  });
-                  
-                  await FileSystem.StorageAccessFramework.writeAsStringAsync(
-                    fileUri,
-                    fileContent,
-                    { encoding: FileSystem.EncodingType.Base64 }
-                  );
-
-                  // Clean up temp file
-                  await FileSystem.deleteAsync(tempUri, { idempotent: true });
-
                   // Save to download history
                   const fileInfo = files.find(f => f.name === fileName);
                   if (fileInfo) {
                     await saveDownloadToHistory({
                       fileName,
                       fileSize: fileInfo.size,
-                      fileUri,
+                      fileUri: downloadResult.uri,
                       serverName: selectedServer.name,
                       serverAddress: `${selectedServer.ip}:${selectedServer.port}`,
                     });
@@ -251,23 +217,55 @@ const downloadFile = async (fileName) => {
 
                   setDownloadingFiles(prev => ({
                     ...prev,
-                    [fileName]: { progress: 100, status: 'completed', uri: fileUri }
+                    [fileName]: { progress: 100, status: 'completed', uri: downloadResult.uri }
                   }));
 
-                  Alert.alert(
-                    'Download Complete',
-                    `${fileName} has been saved to Downloads.`,
-                    [
-                      { text: 'OK', style: 'default' },
-                      {
-                        text: 'View History',
-                        onPress: () => router.push('history')
-                      }
-                    ]
-                  );
+                  // Use Android's SAF to save to Downloads or user-chosen location
+                  try {
+                    // Read file content
+                    const content = await FileSystem.readAsStringAsync(fileUri, {
+                      encoding: FileSystem.EncodingType.Base64,
+                    });
+
+                    // Get permissions and save
+                    const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+                    
+                    if (permissions.granted) {
+                      const newUri = await FileSystem.StorageAccessFramework.createFileAsync(
+                        permissions.directoryUri,
+                        fileName,
+                        'application/octet-stream'
+                      );
+
+                      await FileSystem.StorageAccessFramework.writeAsStringAsync(
+                        newUri,
+                        content,
+                        { encoding: FileSystem.EncodingType.Base64 }
+                      );
+
+                      Alert.alert(
+                        'Success',
+                        `${fileName} saved to Downloads folder`,
+                        [
+                          { text: 'OK' },
+                          { text: 'View History', onPress: () => router.push('history') }
+                        ]
+                      );
+                    } else {
+                      // Fallback: use sharing if permission denied
+                      await Sharing.shareAsync(downloadResult.uri);
+                    }
+                  } catch (safError) {
+                    // If SAF fails, use regular sharing
+                    console.log('SAF error, using sharing:', safError);
+                    const isAvailable = await Sharing.isAvailableAsync();
+                    if (isAvailable) {
+                      await Sharing.shareAsync(downloadResult.uri);
+                    }
+                  }
                 }
               } else {
-                // iOS: Download to documentDirectory then offer to share/save
+                // iOS: Download then share to Files
                 const fileUri = FileSystem.documentDirectory + fileName;
                 const downloadResult = await FileSystem.downloadAsync(url, fileUri);
 
@@ -289,21 +287,18 @@ const downloadFile = async (fileName) => {
                     [fileName]: { progress: 100, status: 'completed', uri: downloadResult.uri }
                   }));
 
-                  // iOS: Offer to save to Files app
+                  // Share to Files app
                   const isAvailable = await Sharing.isAvailableAsync();
                   if (isAvailable) {
                     Alert.alert(
                       'Download Complete',
-                      `${fileName} downloaded. Save to Files?`,
+                      `Save ${fileName} to Files?`,
                       [
                         { text: 'Later', style: 'cancel' },
                         {
-                          text: 'Save to Files',
+                          text: 'Save',
                           onPress: async () => {
-                            await Sharing.shareAsync(downloadResult.uri, {
-                              UTI: 'public.item',
-                              mimeType: 'application/octet-stream',
-                            });
+                            await Sharing.shareAsync(downloadResult.uri);
                           }
                         }
                       ]
@@ -326,7 +321,6 @@ const downloadFile = async (fileName) => {
     Alert.alert('Error', error.message);
   }
 };
-
   // Open file
   const openFile = async (fileUri) => {
     try {
