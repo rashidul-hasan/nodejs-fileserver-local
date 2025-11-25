@@ -13,15 +13,20 @@ import {
   Platform,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
-import { downloadAsync, documentDirectory } from 'expo-file-system';
+// import { downloadAsync, documentDirectory, getInfoAsync } from 'expo-file-system/legacy';
+import * as FileSystem from 'expo-file-system';
 import * as Network from 'expo-network';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { router } from 'expo-router';
 
 const DISCOVERY_PORT = 3001;
 const DISCOVERY_TIMEOUT = 5000;
 const STORAGE_KEY = '@recent_servers';
+const DOWNLOAD_HISTORY_KEY = '@download_history';
 
-export default function App() {
+
+// Main App Component
+export default function FileClient() {
   const [servers, setServers] = useState([]);
   const [recentServers, setRecentServers] = useState([]);
   const [selectedServer, setSelectedServer] = useState(null);
@@ -30,6 +35,7 @@ export default function App() {
   const [discovering, setDiscovering] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [showServerModal, setShowServerModal] = useState(false);
+  const [downloadingFiles, setDownloadingFiles] = useState({});
 
   // Load recent servers on mount
   useEffect(() => {
@@ -151,34 +157,187 @@ export default function App() {
     }
   };
 
-  // Download file
-  const downloadFile = async (fileName) => {
+  // Save download to history
+  const saveDownloadToHistory = async (fileInfo) => {
     try {
-      const url = `http://${selectedServer.ip}:${selectedServer.port}/download/${encodeURIComponent(fileName)}`;
-      const fileUri = documentDirectory + fileName;
-
-      Alert.alert(
-        'Download',
-        `Download ${fileName}?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Download',
-            onPress: async () => {
-              try {
-                const result = await downloadAsync(url, fileUri);
-                if (result) {
-                  Alert.alert('Success', `Downloaded to ${result.uri}`);
-                }
-              } catch (err) {
-                Alert.alert('Error', 'Download failed: ' + err.message);
-              }
-            },
-          },
-        ]
-      );
+      const existingHistory = await AsyncStorage.getItem(DOWNLOAD_HISTORY_KEY);
+      const history = existingHistory ? JSON.parse(existingHistory) : [];
+      
+      const newEntry = {
+        ...fileInfo,
+        id: Date.now().toString(),
+        downloadDate: new Date().toISOString(),
+      };
+      
+      const updatedHistory = [newEntry, ...history].slice(0, 50); // Keep last 50 downloads
+      await AsyncStorage.setItem(DOWNLOAD_HISTORY_KEY, JSON.stringify(updatedHistory));
     } catch (error) {
-      Alert.alert('Error', error.message);
+      console.error('Failed to save download history:', error);
+    }
+  };
+
+  // Download file
+
+
+const downloadFile = async (fileName) => {
+  try {
+    const url = `http://${selectedServer.ip}:${selectedServer.port}/download/${encodeURIComponent(fileName)}`;
+
+    Alert.alert(
+      'Download',
+      `Download ${fileName}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Download',
+          onPress: async () => {
+            try {
+              // Set downloading state
+              setDownloadingFiles(prev => ({
+                ...prev,
+                [fileName]: { progress: 0, status: 'downloading' }
+              }));
+
+              if (Platform.OS === 'android') {
+                // Android: Use Storage Access Framework to save to Downloads
+                const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
+                
+                if (!permissions.granted) {
+                  Alert.alert('Permission Denied', 'Cannot save file without storage permission');
+                  setDownloadingFiles(prev => ({
+                    ...prev,
+                    [fileName]: { progress: 0, status: 'error' }
+                  }));
+                  return;
+                }
+
+                // Download to cache first
+                const tempUri = FileSystem.cacheDirectory + fileName;
+                const downloadResult = await FileSystem.downloadAsync(url, tempUri);
+
+                if (downloadResult.status === 200) {
+                  // Create file in user-selected directory (typically Downloads)
+                  const fileUri = await FileSystem.StorageAccessFramework.createFileAsync(
+                    permissions.directoryUri,
+                    fileName,
+                    'application/octet-stream' // Adjust mime type as needed
+                  );
+
+                  // Read the downloaded file and write to new location
+                  const fileContent = await FileSystem.readAsStringAsync(tempUri, {
+                    encoding: FileSystem.EncodingType.Base64,
+                  });
+                  
+                  await FileSystem.StorageAccessFramework.writeAsStringAsync(
+                    fileUri,
+                    fileContent,
+                    { encoding: FileSystem.EncodingType.Base64 }
+                  );
+
+                  // Clean up temp file
+                  await FileSystem.deleteAsync(tempUri, { idempotent: true });
+
+                  // Save to download history
+                  const fileInfo = files.find(f => f.name === fileName);
+                  if (fileInfo) {
+                    await saveDownloadToHistory({
+                      fileName,
+                      fileSize: fileInfo.size,
+                      fileUri,
+                      serverName: selectedServer.name,
+                      serverAddress: `${selectedServer.ip}:${selectedServer.port}`,
+                    });
+                  }
+
+                  setDownloadingFiles(prev => ({
+                    ...prev,
+                    [fileName]: { progress: 100, status: 'completed', uri: fileUri }
+                  }));
+
+                  Alert.alert(
+                    'Download Complete',
+                    `${fileName} has been saved to Downloads.`,
+                    [
+                      { text: 'OK', style: 'default' },
+                      {
+                        text: 'View History',
+                        onPress: () => router.push('history')
+                      }
+                    ]
+                  );
+                }
+              } else {
+                // iOS: Download to documentDirectory then offer to share/save
+                const fileUri = FileSystem.documentDirectory + fileName;
+                const downloadResult = await FileSystem.downloadAsync(url, fileUri);
+
+                if (downloadResult.status === 200) {
+                  // Save to download history
+                  const fileInfo = files.find(f => f.name === fileName);
+                  if (fileInfo) {
+                    await saveDownloadToHistory({
+                      fileName,
+                      fileSize: fileInfo.size,
+                      fileUri: downloadResult.uri,
+                      serverName: selectedServer.name,
+                      serverAddress: `${selectedServer.ip}:${selectedServer.port}`,
+                    });
+                  }
+
+                  setDownloadingFiles(prev => ({
+                    ...prev,
+                    [fileName]: { progress: 100, status: 'completed', uri: downloadResult.uri }
+                  }));
+
+                  // iOS: Offer to save to Files app
+                  const isAvailable = await Sharing.isAvailableAsync();
+                  if (isAvailable) {
+                    Alert.alert(
+                      'Download Complete',
+                      `${fileName} downloaded. Save to Files?`,
+                      [
+                        { text: 'Later', style: 'cancel' },
+                        {
+                          text: 'Save to Files',
+                          onPress: async () => {
+                            await Sharing.shareAsync(downloadResult.uri, {
+                              UTI: 'public.item',
+                              mimeType: 'application/octet-stream',
+                            });
+                          }
+                        }
+                      ]
+                    );
+                  }
+                }
+              }
+            } catch (err) {
+              setDownloadingFiles(prev => ({
+                ...prev,
+                [fileName]: { progress: 0, status: 'error' }
+              }));
+              Alert.alert('Error', 'Download failed: ' + err.message);
+            }
+          },
+        },
+      ]
+    );
+  } catch (error) {
+    Alert.alert('Error', error.message);
+  }
+};
+
+  // Open file
+  const openFile = async (fileUri) => {
+    try {
+      const canOpen = await Linking.canOpenURL(fileUri);
+      if (canOpen) {
+        await Linking.openURL(fileUri);
+      } else {
+        Alert.alert('Error', 'Cannot open this file type');
+      }
+    } catch (error) {
+      Alert.alert('Error', 'Failed to open file: ' + error.message);
     }
   };
 
@@ -224,6 +383,7 @@ export default function App() {
       '.7z': '📦',
       '.txt': '📝',
       '.md': '📝',
+      '.apk': '🤖'
     };
     return icons[ext] || '📎';
   };
@@ -242,6 +402,41 @@ export default function App() {
       setRefreshing(true);
       fetchFiles(selectedServer);
     }
+  };
+
+  // Render download progress
+  const renderDownloadProgress = (fileName) => {
+    const downloadInfo = downloadingFiles[fileName];
+    if (!downloadInfo) return null;
+
+    if (downloadInfo.status === 'downloading') {
+      return (
+        <View style={styles.downloadProgressContainer}>
+          <ActivityIndicator size="small" color="#667eea" />
+          <Text style={styles.downloadProgressText}>Downloading...</Text>
+        </View>
+      );
+    } else if (downloadInfo.status === 'completed') {
+      return (
+        <View style={styles.downloadCompleteContainer}>
+          <Text style={styles.downloadCompleteText}>✓ Downloaded</Text>
+          <TouchableOpacity 
+            style={styles.openFileBtn}
+            onPress={() => openFile(downloadInfo.uri)}
+          >
+            <Text style={styles.openFileText}>Open</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    } else if (downloadInfo.status === 'error') {
+      return (
+        <View style={styles.downloadErrorContainer}>
+          <Text style={styles.downloadErrorText}>❌ Failed</Text>
+        </View>
+      );
+    }
+
+    return null;
   };
 
   // Render server item
@@ -283,20 +478,30 @@ export default function App() {
 
   // Render file item
   const renderFileItem = ({ item }) => (
-    <TouchableOpacity style={styles.fileItem} onPress={() => downloadFile(item.name)}>
-      <View style={styles.fileIcon}>
-        <Text style={styles.fileIconText}>{getFileIcon(item.name)}</Text>
-      </View>
-      <View style={styles.fileInfo}>
-        <Text style={styles.fileName} numberOfLines={1}>
-          {item.name}
-        </Text>
-        <Text style={styles.fileMeta}>
-          {formatSize(item.size)} • {formatDate(item.modified)}
-        </Text>
-      </View>
-      <Text style={styles.downloadIcon}>⬇️</Text>
-    </TouchableOpacity>
+    <View style={styles.fileItem}>
+      <TouchableOpacity 
+        style={styles.fileContent}
+        onPress={() => downloadFile(item.name)}
+        disabled={downloadingFiles[item.name]?.status === 'downloading'}
+      >
+        <View style={styles.fileIcon}>
+          <Text style={styles.fileIconText}>{getFileIcon(item.name)}</Text>
+        </View>
+        <View style={styles.fileInfo}>
+          <Text style={styles.fileName} numberOfLines={1}>
+            {item.name}
+          </Text>
+          <Text style={styles.fileMeta}>
+            {formatSize(item.size)} • {formatDate(item.modified)}
+          </Text>
+        </View>
+        {!downloadingFiles[item.name] && (
+          <Text style={styles.downloadIcon}>⬇️</Text>
+        )}
+      </TouchableOpacity>
+      
+      {renderDownloadProgress(item.name)}
+    </View>
   );
 
   return (
@@ -308,14 +513,24 @@ export default function App() {
         <Text style={styles.headerTitle}>
           {selectedServer ? selectedServer.name : 'File Client'}
         </Text>
-        {selectedServer && (
-          <TouchableOpacity
-            style={styles.changeServerBtn}
-            onPress={() => setShowServerModal(true)}
-          >
-            <Text style={styles.changeServerText}>Change Server</Text>
-          </TouchableOpacity>
-        )}
+        <View style={styles.headerButtons}>
+          {selectedServer && (
+            <TouchableOpacity
+              style={styles.historyBtn}
+              onPress={() => router.push('history')}
+            >
+              <Text style={styles.historyBtnText}>📋</Text>
+            </TouchableOpacity>
+          )}
+          {selectedServer && (
+            <TouchableOpacity
+              style={styles.changeServerBtn}
+              onPress={() => setShowServerModal(true)}
+            >
+              <Text style={styles.changeServerText}>Change Server</Text>
+            </TouchableOpacity>
+          )}
+        </View>
       </View>
 
       {/* Main Content */}
@@ -449,6 +664,7 @@ export default function App() {
   );
 }
 
+
 const styles = StyleSheet.create({
   container: {
     flex: 1,
@@ -468,6 +684,21 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: '#fff',
     flex: 1,
+  },
+  headerButtons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  historyBtn: {
+    backgroundColor: 'rgba(255,255,255,0.2)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 12,
+    marginRight: 8,
+  },
+  historyBtnText: {
+    color: '#fff',
+    fontSize: 16,
   },
   changeServerBtn: {
     backgroundColor: 'rgba(255,255,255,0.2)',
@@ -528,12 +759,6 @@ const styles = StyleSheet.create({
   serversListContainer: {
     marginTop: 24,
     width: '100%',
-  },
-  serversListTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: '#333',
-    marginBottom: 12,
   },
   serversList: {
     maxHeight: 300,
@@ -624,10 +849,7 @@ const styles = StyleSheet.create({
     padding: 16,
   },
   fileItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
     backgroundColor: '#fff',
-    padding: 16,
     borderRadius: 12,
     marginBottom: 12,
     shadowColor: '#000',
@@ -635,6 +857,12 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1,
     shadowRadius: 4,
     elevation: 3,
+    overflow: 'hidden',
+  },
+  fileContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 16,
   },
   fileIcon: {
     width: 48,
@@ -664,6 +892,55 @@ const styles = StyleSheet.create({
   downloadIcon: {
     fontSize: 24,
     marginLeft: 12,
+  },
+  downloadProgressContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    backgroundColor: '#f8f9fa',
+    borderTopWidth: 1,
+    borderTopColor: '#e9ecef',
+  },
+  downloadProgressText: {
+    marginLeft: 8,
+    fontSize: 14,
+    color: '#666',
+  },
+  downloadCompleteContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 12,
+    backgroundColor: '#d4edda',
+    borderTopWidth: 1,
+    borderTopColor: '#c3e6cb',
+  },
+  downloadCompleteText: {
+    fontSize: 14,
+    color: '#155724',
+    fontWeight: '600',
+  },
+  openFileBtn: {
+    backgroundColor: '#28a745',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  openFileText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  downloadErrorContainer: {
+    padding: 12,
+    backgroundColor: '#f8d7da',
+    borderTopWidth: 1,
+    borderTopColor: '#f5c6cb',
+  },
+  downloadErrorText: {
+    fontSize: 14,
+    color: '#721c24',
+    fontWeight: '600',
   },
   modalOverlay: {
     flex: 1,
@@ -700,5 +977,146 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     color: '#333',
+  },
+  // History Screen Styles
+  historyContainer: {
+    flex: 1,
+    backgroundColor: '#f5f5f5',
+  },
+  historyHeader: {
+    backgroundColor: '#667eea',
+    paddingTop: Platform.OS === 'ios' ? 50 : 40,
+    paddingBottom: 20,
+    paddingHorizontal: 20,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  backButton: {
+    padding: 8,
+  },
+  backButtonText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  historyTitle: {
+    fontSize: 20,
+    fontWeight: 'bold',
+    color: '#fff',
+    flex: 1,
+    textAlign: 'center',
+  },
+  clearHistoryBtn: {
+    padding: 8,
+  },
+  clearHistoryText: {
+    color: '#fff',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  historyLoading: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  historyLoadingText: {
+    marginTop: 12,
+    fontSize: 16,
+    color: '#666',
+  },
+  historyEmpty: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+  },
+  historyEmptyIcon: {
+    fontSize: 64,
+    marginBottom: 16,
+    opacity: 0.5,
+  },
+  historyEmptyText: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#999',
+    marginBottom: 8,
+  },
+  historyEmptySubtext: {
+    fontSize: 14,
+    color: '#bbb',
+    textAlign: 'center',
+  },
+  historyList: {
+    padding: 16,
+  },
+  historyItem: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    marginBottom: 12,
+    padding: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 3,
+  },
+  historyItemContent: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  historyFileIcon: {
+    width: 48,
+    height: 48,
+    backgroundColor: '#667eea',
+    borderRadius: 12,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 12,
+  },
+  historyFileIconText: {
+    fontSize: 20,
+  },
+  historyFileInfo: {
+    flex: 1,
+  },
+  historyFileName: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#333',
+    marginBottom: 4,
+  },
+  historyFileMeta: {
+    fontSize: 13,
+    color: '#666',
+    marginBottom: 2,
+  },
+  historyServerInfo: {
+    fontSize: 12,
+    color: '#999',
+  },
+  historyActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+  },
+  historyOpenBtn: {
+    backgroundColor: '#667eea',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 8,
+    marginRight: 8,
+  },
+  historyOpenText: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '600',
+  },
+  historyDeleteBtn: {
+    padding: 8,
+  },
+  historyDeleteText: {
+    fontSize: 16,
   },
 });
